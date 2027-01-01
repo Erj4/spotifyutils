@@ -9,7 +9,7 @@ setup(
     install_requires=[
         "Click",
         "pyyaml",
-        "spotipy",
+        "spotipy>=2.26",
         "discord"
     ],
     entry_points={

@@ -1,0 +1,218 @@
+import re
+from dataclasses import dataclass, field
+
+from spotifyutils.buffered import auto_paginate
+
+EXPLICIT_DURATION_TOLERANCE_MS = 5000
+
+_VERSION_TAG = r"(?:super\s+)?(?:clean|edited|censored|explicit)(?:\s+version)?"
+_VERSION_SUFFIX = re.compile(
+    rf"\s*(?:[(\[]\s*{_VERSION_TAG}\s*[)\]]|-\s*{_VERSION_TAG})\s*$", re.IGNORECASE
+)
+
+
+def normalise(name):
+    while True:
+        stripped = _VERSION_SUFFIX.sub("", name)
+        if stripped == name:
+            break
+        name = stripped
+    return " ".join(name.casefold().split())
+
+
+def _quote(value):
+    return value.replace('"', "")
+
+
+def _artist_ids(item):
+    return [artist["id"] for artist in item["artists"] if artist.get("id")]
+
+
+def _artist_names(item):
+    return ", ".join(artist["name"] for artist in item["artists"])
+
+
+def _isrc(track):
+    return (track.get("external_ids") or {}).get("isrc")
+
+
+def _is_album(track):
+    return track["album"]["album_type"] == "album"
+
+
+@dataclass
+class Replacement:
+    old: dict
+    new: dict
+    reasons: list
+
+    def describe(self):
+        tags = " + ".join(self.reasons)
+        name = f"{_artist_names(self.old)} - {self.old['name']}"
+        if self.old["type"] == "album":
+            return f"[{tags}] {name} ({self.old['uri']} -> {self.new['uri']})"
+        return (
+            f"[{tags}] {name}: {self.old['album']['name']} -> "
+            f"{self.new['album']['name']} ({self.new['uri']})"
+        )
+
+
+@dataclass
+class Finder:
+    spotify: object
+    saved_album_ids: set = field(default_factory=set)
+    _track_cache: dict = field(default_factory=dict)
+    _album_cache: dict = field(default_factory=dict)
+
+    def _search(self, query, kind, pages=2):
+        results = []
+        for page in range(pages):
+            response = self.spotify.search(
+                query, limit=10, offset=page * 10, type=kind, market="from_token"
+            )
+            items = [item for item in response[f"{kind}s"]["items"] if item]
+            results += items
+            if len(items) < 10:
+                break
+        return results
+
+    def _album_rank(self, track, reference_album=None):
+        album = track["album"]
+        return (
+            album["id"] in self.saved_album_ids,
+            reference_album is not None
+            and normalise(album["name"]) == normalise(reference_album["name"]),
+            _is_album(track),
+            tuple(-int(part) for part in album.get("release_date", "9999").split("-")),
+        )
+
+    def _album_version(self, track):
+        isrc = _isrc(track)
+        if not isrc:
+            return None
+        candidates = [
+            candidate
+            for candidate in self._search(f"isrc:{isrc}", "track", pages=1)
+            if _isrc(candidate) == isrc
+            and _is_album(candidate)
+            and candidate["explicit"] >= track["explicit"]
+            and set(_artist_ids(candidate)) & set(_artist_ids(track))
+        ]
+        return max(candidates, key=self._album_rank, default=None)
+
+    def _explicit_version(self, track):
+        name = normalise(track["name"])
+        primary_artist = track["artists"][0]
+        candidates = [
+            candidate
+            for candidate in self._search(
+                f'track:"{_quote(track["name"])}" artist:"{_quote(primary_artist["name"])}"',
+                "track",
+            )
+            if candidate["explicit"]
+            and normalise(candidate["name"]) == name
+            and primary_artist["id"] in _artist_ids(candidate)
+            and abs(candidate["duration_ms"] - track["duration_ms"])
+            <= EXPLICIT_DURATION_TOLERANCE_MS
+        ]
+        return max(
+            candidates,
+            key=lambda candidate: self._album_rank(candidate, track["album"]),
+            default=None,
+        )
+
+    def track(self, track):
+        if track["id"] in self._track_cache:
+            return self._track_cache[track["id"]]
+
+        best, reasons = track, []
+        if not track["explicit"]:
+            explicit = self._explicit_version(track)
+            if explicit:
+                best, reasons = explicit, ["explicit"]
+        if best["album"]["album_type"] == "single":
+            album = self._album_version(best)
+            if album:
+                best, reasons = album, reasons + ["album"]
+
+        result = Replacement(track, best, reasons) if reasons else None
+        self._track_cache[track["id"]] = result
+        return result
+
+    def _has_explicit_tracks(self, album):
+        if "tracks" in album:
+            tracks = auto_paginate(self.spotify, album["tracks"])
+        else:
+            tracks = auto_paginate(self.spotify, self.spotify.album_tracks(album["id"]))
+        return any(track["explicit"] for track in tracks)
+
+    def album(self, album):
+        if album["id"] in self._album_cache:
+            return self._album_cache[album["id"]]
+
+        result = None
+        if not self._has_explicit_tracks(album):
+            name = normalise(album["name"])
+            primary_artist = album["artists"][0]
+            for candidate in self._search(
+                f'album:"{_quote(album["name"])}" artist:"{_quote(primary_artist["name"])}"',
+                "album",
+            ):
+                if (
+                    candidate["id"] != album["id"]
+                    and normalise(candidate["name"]) == name
+                    and candidate["album_type"] == album["album_type"]
+                    and candidate["total_tracks"] == album["total_tracks"]
+                    and primary_artist["id"] in _artist_ids(candidate)
+                    and self._has_explicit_tracks(candidate)
+                ):
+                    result = Replacement(album, candidate, ["explicit"])
+                    break
+
+        self._album_cache[album["id"]] = result
+        return result
+
+
+def _chunks(items, size):
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
+def playlist_entries(spotify, playlist_id):
+    entries = []
+    for entry in auto_paginate(spotify, spotify.playlist_items(playlist_id, additional_types=("track",))):
+        item = entry.get("item") or entry.get("track")
+        if item and item.get("type") == "track" and not entry.get("is_local") and item.get("id"):
+            entries.append(item)
+        else:
+            entries.append(None)
+    return entries
+
+
+def replace_in_playlist(spotify, playlist_id, entries, replacements):
+    present = {entry["uri"] for entry in entries if entry}
+    offset = 0
+    for position, entry in enumerate(entries):
+        replacement = entry and replacements.get(entry["uri"])
+        if not replacement or replacement.new["uri"] in present:
+            continue
+        spotify.playlist_add_items(playlist_id, [replacement.new["uri"]], position=position + offset)
+        present.add(replacement.new["uri"])
+        offset += 1
+
+    old = list({entry["uri"] for entry in entries if entry and entry["uri"] in replacements})
+    for chunk in _chunks(old, 100):
+        spotify.playlist_remove_all_occurrences_of_items(playlist_id, chunk)
+
+
+def replace_in_library(spotify, replacements, add, delete, contains):
+    new = list({replacement.new["uri"] for replacement in replacements})
+    saved = set()
+    for chunk in _chunks(new, 40):
+        saved |= {uri for uri, is_saved in zip(chunk, contains(chunk)) if is_saved}
+
+    to_add = [uri for uri in new if uri not in saved]
+    for chunk in _chunks(to_add, 40):
+        add(chunk)
+    for chunk in _chunks([replacement.old["uri"] for replacement in replacements], 40):
+        delete(chunk)

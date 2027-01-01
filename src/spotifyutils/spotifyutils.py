@@ -5,6 +5,7 @@ import yaml
 
 from spotifyutils.buffered import auto_paginate, BufferedFunction
 from spotifyutils.connection import get_connection
+from spotifyutils import upgrade
 
 
 @click.group()
@@ -73,7 +74,7 @@ def get_user_playlist_id(spotify, name):
         )
 
     playlist = playlists[name]
-    length = playlist["tracks"]["total"]
+    length = (playlist.get("items") or playlist.get("tracks"))["total"]
 
     click.echo(f"Playlist {name} has {length} song(s)")
 
@@ -126,3 +127,87 @@ def like_playlist(spotify, playlist_id, interactive):
 
                 if not interactive or click.confirm("Add to library?", default=True, err=True):
                     buffered_save_track(track["id"])
+
+
+@cli.command()
+@click.option("--liked/--no-liked", default=True, help="Check Liked Songs.")
+@click.option("--albums/--no-albums", default=True, help="Check saved albums.")
+@click.option("--playlist", "-p", "playlist_names", multiple=True,
+              help="Only check these playlists (default: all playlists you own).")
+@click.option("--no-playlists", is_flag=True)
+@click.option("--interactive", "-i", is_flag=True)
+@click.option("--dry-run", is_flag=True, help="Only list the swaps.")
+@click.pass_obj
+def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run):
+    """Swap singles for identical album tracks and clean versions for explicit ones."""
+    me = spotify.current_user()["id"]
+
+    saved_albums = [
+        entry["album"]
+        for entry in auto_paginate(spotify, spotify.current_user_saved_albums(limit=50))
+    ]
+    finder = upgrade.Finder(spotify, {album["id"] for album in saved_albums})
+
+    decisions = {}
+
+    def select(where, found):
+        selected = {}
+        for uri, replacement in found.items():
+            click.echo(f"{where}: {replacement.describe()}", err=interactive)
+            if interactive and not dry_run and uri not in decisions:
+                decisions[uri] = click.confirm("Swap?", default=True, err=True)
+            if decisions.get(uri, True):
+                selected[uri] = replacement
+        return selected
+
+    def find_tracks(tracks):
+        found = {}
+        for track in tracks:
+            replacement = finder.track(track)
+            if replacement:
+                found[track["uri"]] = replacement
+        return found
+
+    if liked:
+        tracks = [
+            entry["track"]
+            for entry in auto_paginate(spotify, spotify.current_user_saved_tracks(limit=50))
+            if entry.get("track") and entry["track"].get("id")
+        ]
+        found = select("Liked Songs", find_tracks(tracks))
+        if not dry_run and found:
+            upgrade.replace_in_library(
+                spotify, list(found.values()),
+                spotify.current_user_saved_tracks_add,
+                spotify.current_user_saved_tracks_delete,
+                spotify.current_user_saved_tracks_contains,
+            )
+
+    if albums:
+        found = select("Saved albums", {
+            album["uri"]: replacement for album in saved_albums
+            if (replacement := finder.album(album))
+        })
+        if not dry_run and found:
+            upgrade.replace_in_library(
+                spotify, list(found.values()),
+                spotify.current_user_saved_albums_add,
+                spotify.current_user_saved_albums_delete,
+                spotify.current_user_saved_albums_contains,
+            )
+
+    if not no_playlists:
+        playlists = [
+            playlist for playlist in auto_paginate(spotify, spotify.current_user_playlists())
+            if playlist["owner"]["id"] == me
+            and (not playlist_names or playlist["name"] in playlist_names)
+        ]
+        missing = set(playlist_names) - {playlist["name"] for playlist in playlists}
+        if missing:
+            raise click.exceptions.UsageError(f"Not playlists you own: {sorted(missing)}")
+
+        for playlist in playlists:
+            entries = upgrade.playlist_entries(spotify, playlist["id"])
+            found = select(playlist["name"], find_tracks(entry for entry in entries if entry))
+            if not dry_run and found:
+                upgrade.replace_in_playlist(spotify, playlist["id"], entries, found)
