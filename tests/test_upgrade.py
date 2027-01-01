@@ -29,7 +29,7 @@ class FakeSpotify:
         self._album_tracks = album_tracks or {}
         self.calls = []
 
-    def search(self, q, limit, offset, type, market):
+    def search(self, q, limit, offset, type):
         if type == "track":
             if q.startswith("isrc:"):
                 items = [t for t in self.tracks if t["external_ids"].get("isrc") == q[5:]]
@@ -100,6 +100,13 @@ def test_clean_single_replaced_by_explicit_album_track():
     assert replacement.reasons == ["explicit", "album"]
 
 
+def test_clean_track_on_explicit_album_is_kept():
+    on_album = track("c", "Song", album("aa", "Album"), isrc="C1")
+    explicit_single = track("e", "Song", album("sb", "Song", "single"), explicit=True, isrc="E1")
+    fake = FakeSpotify([on_album, explicit_single], album_tracks={"aa": [on_album, track("x", "Other", None, explicit=True)]})
+    assert upgrade.Finder(fake).track(on_album) is None
+
+
 def test_explicit_needs_similar_duration():
     clean = track("c", "Song", album("aa", "Album"), isrc="C1")
     extended = track("e", "Song", album("ab", "Album"), explicit=True, isrc="E1", duration_ms=260000)
@@ -129,3 +136,12 @@ def test_playlist_replacement_keeps_positions():
         ("add", [new_b["uri"]], 2),
         ("remove", sorted([b["uri"], c["uri"]])),
     ]
+
+
+def test_compilations_and_other_artists_albums_are_ignored():
+    clean = track("c", "Song", album("aa", "Album"), isrc="C1")
+    playlist_album = track("e1", "Song", album("va", "Rainy Day Indie", "compilation"), explicit=True, isrc="E1")
+    soundtrack = album("st", "Soundtrack")
+    soundtrack["artists"] = [{"id": "va", "name": "Various Artists"}]
+    soundtrack_track = track("e2", "Song", soundtrack, explicit=True, isrc="E1")
+    assert upgrade.Finder(FakeSpotify([clean, playlist_album, soundtrack_track])).track(clean) is None

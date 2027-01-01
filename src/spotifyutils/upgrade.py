@@ -36,6 +36,13 @@ def _isrc(track):
     return (track.get("external_ids") or {}).get("isrc")
 
 
+def _own_release(candidate, track):
+    album = candidate["album"]
+    return album["album_type"] != "compilation" and bool(
+        set(_artist_ids(album)) & set(_artist_ids(track))
+    )
+
+
 def _is_album(track):
     return track["album"]["album_type"] == "album"
 
@@ -63,12 +70,13 @@ class Finder:
     saved_album_ids: set = field(default_factory=set)
     _track_cache: dict = field(default_factory=dict)
     _album_cache: dict = field(default_factory=dict)
+    _explicit_album_cache: dict = field(default_factory=dict)
 
     def _search(self, query, kind, pages=2):
         results = []
         for page in range(pages):
             response = self.spotify.search(
-                query, limit=10, offset=page * 10, type=kind, market="from_token"
+                query, limit=10, offset=page * 10, type=kind
             )
             items = [item for item in response[f"{kind}s"]["items"] if item]
             results += items
@@ -96,7 +104,7 @@ class Finder:
             if _isrc(candidate) == isrc
             and _is_album(candidate)
             and candidate["explicit"] >= track["explicit"]
-            and set(_artist_ids(candidate)) & set(_artist_ids(track))
+            and _own_release(candidate, track)
         ]
         return max(candidates, key=self._album_rank, default=None)
 
@@ -112,6 +120,7 @@ class Finder:
             if candidate["explicit"]
             and normalise(candidate["name"]) == name
             and primary_artist["id"] in _artist_ids(candidate)
+            and _own_release(candidate, track)
             and abs(candidate["duration_ms"] - track["duration_ms"])
             <= EXPLICIT_DURATION_TOLERANCE_MS
         ]
@@ -126,7 +135,7 @@ class Finder:
             return self._track_cache[track["id"]]
 
         best, reasons = track, []
-        if not track["explicit"]:
+        if not track["explicit"] and not self._on_explicit_album(track):
             explicit = self._explicit_version(track)
             if explicit:
                 best, reasons = explicit, ["explicit"]
@@ -138,6 +147,14 @@ class Finder:
         result = Replacement(track, best, reasons) if reasons else None
         self._track_cache[track["id"]] = result
         return result
+
+    def _on_explicit_album(self, track):
+        album = track["album"]
+        if not _is_album(track):
+            return False
+        if album["id"] not in self._explicit_album_cache:
+            self._explicit_album_cache[album["id"]] = self._has_explicit_tracks(album)
+        return self._explicit_album_cache[album["id"]]
 
     def _has_explicit_tracks(self, album):
         if "tracks" in album:
