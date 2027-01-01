@@ -77,8 +77,11 @@ def auth(auth_manager):
     """Sign in to Spotify (PKCE) and cache the token."""
     if not isinstance(auth_manager, connection.SpotifyPKCE):
         raise click.exceptions.UsageError("auth needs --client-id")
-    click.echo(f"Open this URL, approve, then paste the address you land on:\n{auth_manager.get_authorize_url()}")
-    redirect = click.prompt("Address", hide_input=True)
+    url = auth_manager.get_authorize_url()
+    redirect = click.prompt(
+        f"Open this URL, approve, then paste the address you land on:\n{url}\nAddress",
+        hide_input=True,
+    )
     auth_manager.get_access_token(auth_manager.parse_response_code(redirect), check_cache=False)
     click.echo(f"Token saved to {auth_manager.cache_handler.cache_path}")
 
