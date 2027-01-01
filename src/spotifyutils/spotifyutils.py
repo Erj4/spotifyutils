@@ -135,9 +135,10 @@ def like_playlist(spotify, playlist_id, interactive):
 @click.option("--playlist", "-p", "playlist_names", multiple=True,
               help="Only check these playlists (default: all playlists you own).")
 @click.option("--no-playlists", is_flag=True)
-@click.option("--apply", is_flag=True, help="Make the changes (default: only list them).")
+@click.option("--interactive", "-i", is_flag=True)
+@click.option("--dry-run", is_flag=True, help="Only list the swaps.")
 @click.pass_obj
-def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, apply):
+def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run):
     """Swap singles for identical album tracks and clean versions for explicit ones."""
     me = spotify.current_user()["id"]
 
@@ -147,9 +148,17 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, apply
     ]
     finder = upgrade.Finder(spotify, {album["id"] for album in saved_albums})
 
-    def report(where, replacements):
-        for replacement in replacements:
-            click.echo(f"{where}: {replacement.describe()}")
+    decisions = {}
+
+    def select(where, found):
+        selected = {}
+        for uri, replacement in found.items():
+            click.echo(f"{where}: {replacement.describe()}", err=interactive)
+            if interactive and not dry_run and uri not in decisions:
+                decisions[uri] = click.confirm("Swap?", default=True, err=True)
+            if decisions.get(uri, True):
+                selected[uri] = replacement
+        return selected
 
     def find_tracks(tracks):
         found = {}
@@ -165,9 +174,8 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, apply
             for entry in auto_paginate(spotify, spotify.current_user_saved_tracks(limit=50))
             if entry.get("track") and entry["track"].get("id")
         ]
-        found = find_tracks(tracks)
-        report("Liked Songs", found.values())
-        if apply and found:
+        found = select("Liked Songs", find_tracks(tracks))
+        if not dry_run and found:
             upgrade.replace_in_library(
                 spotify, list(found.values()),
                 spotify.current_user_saved_tracks_add,
@@ -176,11 +184,13 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, apply
             )
 
     if albums:
-        found = [r for r in map(finder.album, saved_albums) if r]
-        report("Saved albums", found)
-        if apply and found:
+        found = select("Saved albums", {
+            album["uri"]: replacement for album in saved_albums
+            if (replacement := finder.album(album))
+        })
+        if not dry_run and found:
             upgrade.replace_in_library(
-                spotify, found,
+                spotify, list(found.values()),
                 spotify.current_user_saved_albums_add,
                 spotify.current_user_saved_albums_delete,
                 spotify.current_user_saved_albums_contains,
@@ -198,10 +208,6 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, apply
 
         for playlist in playlists:
             entries = upgrade.playlist_entries(spotify, playlist["id"])
-            found = find_tracks(entry for entry in entries if entry)
-            report(playlist["name"], found.values())
-            if apply and found:
+            found = select(playlist["name"], find_tracks(entry for entry in entries if entry))
+            if not dry_run and found:
                 upgrade.replace_in_playlist(spotify, playlist["id"], entries, found)
-
-    if not apply:
-        click.echo("Dry run: nothing changed. Re-run with --apply to make these changes.")
