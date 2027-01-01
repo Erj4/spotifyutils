@@ -1,0 +1,131 @@
+from spotifyutils import upgrade
+
+ARTIST = {"id": "a1", "name": "Artist"}
+
+
+def album(id, name, album_type="album", release_date="2020-01-01", total_tracks=10, tracks=None):
+    result = {
+        "id": id, "uri": f"spotify:album:{id}", "type": "album", "name": name,
+        "album_type": album_type, "release_date": release_date,
+        "total_tracks": total_tracks, "artists": [ARTIST],
+    }
+    if tracks is not None:
+        result["tracks"] = {"items": tracks, "next": None}
+    return result
+
+
+def track(id, name, on_album, explicit=False, isrc=None, duration_ms=200000):
+    return {
+        "id": id, "uri": f"spotify:track:{id}", "type": "track", "name": name,
+        "album": on_album, "explicit": explicit, "duration_ms": duration_ms,
+        "artists": [ARTIST], "external_ids": {"isrc": isrc} if isrc else {},
+    }
+
+
+class FakeSpotify:
+    def __init__(self, tracks=(), albums=(), album_tracks=None):
+        self.tracks = list(tracks)
+        self.albums = list(albums)
+        self._album_tracks = album_tracks or {}
+        self.calls = []
+
+    def search(self, q, limit, offset, type, market):
+        if type == "track":
+            if q.startswith("isrc:"):
+                items = [t for t in self.tracks if t["external_ids"].get("isrc") == q[5:]]
+            else:
+                items = [t for t in self.tracks if f'track:"{upgrade.normalise(t["name"])}' in q.casefold()
+                         or t["name"].casefold() in q.casefold()]
+        else:
+            items = [a for a in self.albums if upgrade.normalise(a["name"]) in q.casefold()]
+        return {f"{type}s": {"items": items[offset:offset + limit]}}
+
+    def album_tracks(self, album_id):
+        return {"items": self._album_tracks.get(album_id, []), "next": None}
+
+    def next(self, page):
+        return None
+
+    def playlist_add_items(self, playlist_id, items, position=None):
+        self.calls.append(("add", items, position))
+
+    def playlist_remove_all_occurrences_of_items(self, playlist_id, items):
+        self.calls.append(("remove", sorted(items)))
+
+
+def test_normalise_strips_version_suffixes():
+    assert upgrade.normalise("Song (Clean)") == "song"
+    assert upgrade.normalise("Song - Edited Version") == "song"
+    assert upgrade.normalise("Song [Explicit]") == "song"
+    assert upgrade.normalise("Song - Radio Edit") == "song - radio edit"
+
+
+def test_single_replaced_by_identical_album_track():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    on_album = track("t", "Song", album("aa", "Album"), isrc="X1")
+    other_recording = track("o", "Song", album("ab", "Live"), isrc="X2")
+    finder = upgrade.Finder(FakeSpotify([single, on_album, other_recording]))
+
+    replacement = finder.track(single)
+
+    assert replacement.new is on_album
+    assert replacement.reasons == ["album"]
+
+
+def test_album_track_is_left_alone():
+    on_album = track("t", "Song", album("aa", "Album"), explicit=True, isrc="X1")
+    assert upgrade.Finder(FakeSpotify([on_album])).track(on_album) is None
+
+
+def test_prefers_saved_album_then_earliest():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    original = track("t1", "Song", album("a1", "Album", release_date="2019-05-01"), isrc="X1")
+    deluxe = track("t2", "Song", album("a2", "Album (Deluxe)", release_date="2021-05-01"), isrc="X1")
+    fake = FakeSpotify([single, deluxe, original])
+
+    assert upgrade.Finder(fake).track(single).new is original
+    assert upgrade.Finder(fake, {"a2"}).track(single).new is deluxe
+
+
+def test_clean_single_replaced_by_explicit_album_track():
+    clean_single = track("c", "Song", album("sa", "Song", "single"), isrc="C1")
+    explicit_single = track("e", "Song", album("sb", "Song", "single"), explicit=True, isrc="E1")
+    explicit_album = track("ea", "Song", album("aa", "Album"), explicit=True, isrc="E1")
+    clean_album = track("ca", "Song", album("ac", "Album"), isrc="C1")
+    finder = upgrade.Finder(FakeSpotify([clean_single, explicit_single, explicit_album, clean_album]))
+
+    replacement = finder.track(clean_single)
+
+    assert replacement.new is explicit_album
+    assert replacement.reasons == ["explicit", "album"]
+
+
+def test_explicit_needs_similar_duration():
+    clean = track("c", "Song", album("aa", "Album"), isrc="C1")
+    extended = track("e", "Song", album("ab", "Album"), explicit=True, isrc="E1", duration_ms=260000)
+    assert upgrade.Finder(FakeSpotify([clean, extended])).track(clean) is None
+
+
+def test_clean_album_replaced_by_explicit_album():
+    clean_tracks = [track("c1", "One", None), track("c2", "Two", None)]
+    explicit_tracks = [track("e1", "One", None, explicit=True), track("e2", "Two", None)]
+    clean = album("clean", "Album", total_tracks=2, tracks=clean_tracks)
+    explicit = album("explicit", "Album", total_tracks=2)
+    deluxe = album("deluxe", "Album (Deluxe)", total_tracks=4)
+    fake = FakeSpotify(albums=[deluxe, clean, explicit], album_tracks={"explicit": explicit_tracks})
+
+    assert upgrade.Finder(fake).album(clean).new is explicit
+
+
+def test_playlist_replacement_keeps_positions():
+    a, b, c, new_b = (track(i, i, album("x", "X")) for i in ("a", "b", "c", "nb"))
+    fake = FakeSpotify()
+    replacements = {b["uri"]: upgrade.Replacement(b, new_b, ["album"]),
+                    c["uri"]: upgrade.Replacement(c, a, ["album"])}
+
+    upgrade.replace_in_playlist(fake, "p", [a, None, b, c, b], replacements)
+
+    assert fake.calls == [
+        ("add", [new_b["uri"]], 2),
+        ("remove", sorted([b["uri"], c["uri"]])),
+    ]
