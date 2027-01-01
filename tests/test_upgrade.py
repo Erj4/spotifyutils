@@ -176,3 +176,13 @@ def test_state_is_dropped_when_rules_change(tmp_path, monkeypatch):
     state.save()
     monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
     assert upgrade.State(path).tracks == {}
+
+
+def test_remix_releases_only_for_remixes():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    remixes = track("r", "Song", album("ra", "Song (Remixes)"), isrc="X1")
+    assert upgrade.Finder(FakeSpotify([single, remixes])).track(single) is None
+
+    rework = track("w", "Song Rework", album("wa", "Song Rework", "single"), isrc="X2")
+    on_remixes = track("v", "Song Rework", album("va", "Remixes"), isrc="X2")
+    assert upgrade.Finder(FakeSpotify([rework, on_remixes])).track(rework).new is on_remixes

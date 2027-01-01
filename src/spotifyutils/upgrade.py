@@ -47,8 +47,14 @@ def _isrc(track):
     return (track.get("external_ids") or {}).get("isrc")
 
 
+_REMIX = re.compile(r"\bremix(es|ed)?\b", re.IGNORECASE)
+_REWORK = re.compile(r"\b(re)?mix(es|ed)?\b|\brework\b|\bedit\b", re.IGNORECASE)
+
+
 def _own_release(candidate, track):
     album = candidate["album"]
+    if _REMIX.search(album["name"]) and not _REWORK.search(track["name"]):
+        return False
     return album["album_type"] != "compilation" and bool(
         set(_artist_ids(album)) & set(_artist_ids(track))
     )
