@@ -2,6 +2,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 
 from spotifyutils.buffered import auto_paginate
@@ -74,13 +75,16 @@ class Replacement:
         )
 
 
+_DATE_FORMATS = {"year": "%Y", "month": "%Y-%m", "day": "%Y-%m-%d"}
+
+
 def _release_time(album):
+    precision = album.get("release_date_precision", "day")
     try:
-        parts = [int(part) for part in album.get("release_date", "1970").split("-")]
-        parts += [1] * (3 - len(parts))
-        return time.mktime((max(parts[0], 1970), *parts[1:3], 0, 0, 0, 0, 0, -1))
-    except (ValueError, OverflowError):
+        released = datetime.strptime(album["release_date"], _DATE_FORMATS[precision])
+    except (KeyError, ValueError):
         return 0
+    return released.replace(tzinfo=timezone.utc).timestamp()
 
 
 class State:
@@ -158,7 +162,7 @@ class Finder:
             reference_album is not None
             and normalise(album["name"]) == normalise(reference_album["name"]),
             _is_album(track),
-            tuple(-int(part) for part in album.get("release_date", "9999").split("-")),
+            -(_release_time(album) or float("inf")),
         )
 
     def _album_version(self, track):

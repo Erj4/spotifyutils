@@ -6,7 +6,7 @@ ARTIST = {"id": "a1", "name": "Artist"}
 def album(id, name, album_type="album", release_date="2020-01-01", total_tracks=10, tracks=None):
     result = {
         "id": id, "uri": f"spotify:album:{id}", "type": "album", "name": name,
-        "album_type": album_type, "release_date": release_date,
+        "album_type": album_type, "release_date": release_date, "release_date_precision": "day",
         "total_tracks": total_tracks, "artists": [ARTIST],
     }
     if tracks is not None:
