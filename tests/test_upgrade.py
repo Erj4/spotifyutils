@@ -6,7 +6,7 @@ ARTIST = {"id": "a1", "name": "Artist"}
 def album(id, name, album_type="album", release_date="2020-01-01", total_tracks=10, tracks=None):
     result = {
         "id": id, "uri": f"spotify:album:{id}", "type": "album", "name": name,
-        "album_type": album_type, "release_date": release_date,
+        "album_type": album_type, "release_date": release_date, "release_date_precision": "day",
         "total_tracks": total_tracks, "artists": [ARTIST],
     }
     if tracks is not None:
@@ -145,3 +145,34 @@ def test_compilations_and_other_artists_albums_are_ignored():
     soundtrack["artists"] = [{"id": "va", "name": "Various Artists"}]
     soundtrack_track = track("e2", "Song", soundtrack, explicit=True, isrc="E1")
     assert upgrade.Finder(FakeSpotify([clean, playlist_album, soundtrack_track])).track(clean) is None
+
+
+def test_state_skips_checked_tracks_until_recheck_due(tmp_path):
+    path = str(tmp_path / "state.json")
+    now = upgrade._release_time({"release_date": "2026-06-01"})
+    new_single = track("n", "New", album("na", "New", "single", release_date="2026-05-01"), isrc="N1")
+    old_single = track("o", "Old", album("oa", "Old", "single", release_date="2020-05-01"), isrc="O1")
+    fake = FakeSpotify([new_single, old_single])
+
+    def run(days, tracks):
+        state = upgrade.State(path, now=now + days * upgrade.DAY)
+        finder = upgrade.Finder(fake, state=state)
+        for t in tracks:
+            assert finder.track(t) is None
+        state.save()
+        return finder.searched
+
+    per_track = run(0, [new_single])
+    assert run(0, [old_single]) == per_track
+    assert run(1, [new_single, old_single]) == 0
+    assert run(8, [new_single, old_single]) == per_track
+    assert run(91, [new_single, old_single]) == 2 * per_track
+
+
+def test_state_is_dropped_when_rules_change(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    state = upgrade.State(path)
+    state.mark_checked(track("t", "Song", album("aa", "Album")))
+    state.save()
+    monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
+    assert upgrade.State(path).tracks == {}
