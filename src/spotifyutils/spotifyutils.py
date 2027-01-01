@@ -1,19 +1,29 @@
 import asyncio
 import click
-import discord
 import yaml
 
 from spotifyutils.buffered import auto_paginate, BufferedFunction
-from spotifyutils.connection import get_connection
-from spotifyutils import upgrade
+from spotifyutils import connection, upgrade
 
 
 @click.group()
 @click.option("--cred-file", "--credentials-file", "-c", default="credentials.yaml")
-@click.option("--callback-url", "--url", default="http://localhost:30001")
+@click.option("--client-id", envvar="SPOTIFY_CLIENT_ID",
+              help="Use PKCE sign-in with this client ID instead of a credentials file.")
+@click.option("--cache-path", envvar="SPOTIFY_CACHE_PATH", default=".cache")
+@click.option("--callback-url", "--url")
 @click.option("--discord-user-id", "--discord-user", required=False)
 @click.pass_context
-def cli(ctx, cred_file, callback_url, discord_user_id):
+def cli(ctx, cred_file, client_id, cache_path, callback_url, discord_user_id):
+    if client_id:
+        auth_manager = connection.get_pkce_auth(
+            client_id, callback_url or "http://127.0.0.1:30001/callback", cache_path)
+        if ctx.invoked_subcommand == "auth":
+            ctx.obj = auth_manager
+        else:
+            ctx.obj = connection.get_pkce_connection(auth_manager)
+        return
+
     with click.open_file(cred_file) as f:
         credentials = yaml.safe_load(f)
 
@@ -30,6 +40,8 @@ def cli(ctx, cred_file, callback_url, discord_user_id):
             f"Spotify secret missing from credential file '{cred_file}'")
 
     async def discord_send_auth_request(credentials, user_id, url):
+        import discord
+
         if "discord" not in credentials:
             raise click.exceptions.ClickException(
                 f"Discord credentials missing from credential file '{cred_file}'")
@@ -51,12 +63,24 @@ def cli(ctx, cred_file, callback_url, discord_user_id):
             asyncio.run(discord_send_auth_request(
                 credentials, discord_user_id, url))
 
-    ctx.obj = get_connection(
+    ctx.obj = connection.get_connection(
         credentials["spotify"]["id"],
         credentials["spotify"]["secret"],
         send_auth_request,
-        callback_url
+        callback_url or "http://127.0.0.1:30001/callback"
     )
+
+
+@cli.command()
+@click.pass_obj
+def auth(auth_manager):
+    """Sign in to Spotify (PKCE) and cache the token."""
+    if not isinstance(auth_manager, connection.SpotifyPKCE):
+        raise click.exceptions.UsageError("auth needs --client-id")
+    click.echo(f"Open this URL, approve, then paste the address you land on:\n{auth_manager.get_authorize_url()}")
+    redirect = click.prompt("Address", hide_input=True)
+    auth_manager.get_access_token(auth_manager.parse_response_code(redirect), check_cache=False)
+    click.echo(f"Token saved to {auth_manager.cache_handler.cache_path}")
 
 
 def get_user_playlist_id(spotify, name):
@@ -137,8 +161,10 @@ def like_playlist(spotify, playlist_id, interactive):
 @click.option("--no-playlists", is_flag=True)
 @click.option("--interactive", "-i", is_flag=True)
 @click.option("--dry-run", is_flag=True, help="Only list the swaps.")
+@click.option("--state", "state_path", envvar="SPOTIFYUTILS_STATE", type=click.Path(dir_okay=False),
+              help="Remember checked tracks here and skip them until a recheck is due.")
 @click.pass_obj
-def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run):
+def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run, state_path):
     """Swap singles for identical album tracks and clean versions for explicit ones."""
     me = spotify.current_user()["id"]
 
@@ -146,7 +172,8 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
         entry["album"]
         for entry in auto_paginate(spotify, spotify.current_user_saved_albums(limit=50))
     ]
-    finder = upgrade.Finder(spotify, {album["id"] for album in saved_albums})
+    state = upgrade.State(state_path)
+    finder = upgrade.Finder(spotify, {album["id"] for album in saved_albums}, state)
 
     decisions = {}
 
@@ -156,6 +183,8 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
             click.echo(f"{where}: {replacement.describe()}", err=interactive)
             if interactive and not dry_run and uri not in decisions:
                 decisions[uri] = click.confirm("Swap?", default=True, err=True)
+                if not decisions[uri]:
+                    state.mark_checked(replacement.old)
             if decisions.get(uri, True):
                 selected[uri] = replacement
         return selected
@@ -211,3 +240,6 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
             found = select(playlist["name"], find_tracks(entry for entry in entries if entry))
             if not dry_run and found:
                 upgrade.replace_in_playlist(spotify, playlist["id"], entries, found)
+
+    state.save()
+    click.echo(f"Done: {finder.searched} searches.", err=True)

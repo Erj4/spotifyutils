@@ -10,3 +10,9 @@ Build using the following command (replacing `VERSION` with the desired version 
 `spotifyutils upgrade-versions` finds tracks in Liked Songs and your own playlists that are singles with an identical (same ISRC) album release, or clean tracks with an explicit version, and saved albums with an explicit version. It swaps them straight away; use `--dry-run` to only list them, or `-i` to confirm each swap.
 
 Replaced Liked Songs move to the top of the list, since Spotify sets a new added date.
+
+`--state FILE` remembers tracks and albums that had nothing better, and skips them until a recheck is due (weekly for singles released in the last year, otherwise every 90 days, and all of them when the rules change).
+
+## Signing in without a client secret
+
+With `--client-id` (or `SPOTIFY_CLIENT_ID`), sign-in uses PKCE and the token is cached at `--cache-path` (`SPOTIFY_CACHE_PATH`). Run `spotifyutils --client-id ID auth` once, open the URL, and paste back the `http://127.0.0.1:30001/callback?...` address you land on. The app needs that redirect URI.

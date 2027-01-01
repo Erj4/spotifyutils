@@ -2,7 +2,7 @@ from setuptools import find_packages, setup
 
 setup(
     name="spotifyutils",
-    version="0.2",
+    version="0.3",
     py_modules="spotifyutils",
     packages=find_packages("src"),
     package_dir={"": "src"},
@@ -10,8 +10,8 @@ setup(
         "Click",
         "pyyaml",
         "spotipy>=2.26",
-        "discord"
     ],
+    extras_require={"discord": ["discord"]},
     entry_points={
         "console_scripts": ["spotifyutils=spotifyutils:cli"]
     }

@@ -1,9 +1,19 @@
+import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
 
 from spotifyutils.buffered import auto_paginate
 
 EXPLICIT_DURATION_TOLERANCE_MS = 5000
+
+# Bump when the matching rules change, so earlier "nothing better" results are rechecked.
+RULES_VERSION = 2
+
+DAY = 24 * 60 * 60
+RECENT_SINGLE_RECHECK = 7 * DAY
+RECHECK = 90 * DAY
 
 _VERSION_TAG = r"(?:super\s+)?(?:clean|edited|censored|explicit)(?:\s+version)?"
 _VERSION_SUFFIX = re.compile(
@@ -64,10 +74,66 @@ class Replacement:
         )
 
 
+def _release_time(album):
+    try:
+        parts = [int(part) for part in album.get("release_date", "1970").split("-")]
+        parts += [1] * (3 - len(parts))
+        return time.mktime((max(parts[0], 1970), *parts[1:3], 0, 0, 0, 0, 0, -1))
+    except (ValueError, OverflowError):
+        return 0
+
+
+class State:
+    """Remembers which tracks and albums had no better version, and when that was checked."""
+
+    def __init__(self, path=None, now=None):
+        self.path = path
+        self.now = now or time.time()
+        data = {}
+        if path and os.path.exists(path):
+            with open(path) as f:
+                data = json.load(f)
+        if data.get("rules") != RULES_VERSION:
+            data = {}
+        self.tracks = data.get("tracks", {})
+        self.albums = data.get("albums", {})
+
+    def _interval(self, item):
+        album = item.get("album", item)
+        recent = self.now - _release_time(album) < 365 * DAY
+        if album["album_type"] == "single" and recent:
+            return RECENT_SINGLE_RECHECK
+        return RECHECK
+
+    def _entries(self, item):
+        return self.albums if item["type"] == "album" else self.tracks
+
+    def is_fresh(self, item):
+        checked = self._entries(item).get(item["id"])
+        return checked is not None and self.now - checked < self._interval(item)
+
+    def mark_checked(self, item):
+        self._entries(item)[item["id"]] = int(self.now)
+        self._unsaved = getattr(self, "_unsaved", 0) + 1
+        if self._unsaved >= 200:
+            self.save()
+
+    def save(self):
+        if not self.path:
+            return
+        tmp = f"{self.path}.tmp"
+        with open(tmp, "w") as f:
+            json.dump({"rules": RULES_VERSION, "tracks": self.tracks, "albums": self.albums}, f)
+        os.replace(tmp, self.path)
+        self._unsaved = 0
+
+
 @dataclass
 class Finder:
     spotify: object
     saved_album_ids: set = field(default_factory=set)
+    state: State = field(default_factory=State)
+    searched: int = 0
     _track_cache: dict = field(default_factory=dict)
     _album_cache: dict = field(default_factory=dict)
     _explicit_album_cache: dict = field(default_factory=dict)
@@ -75,6 +141,7 @@ class Finder:
     def _search(self, query, kind, pages=2):
         results = []
         for page in range(pages):
+            self.searched += 1
             response = self.spotify.search(
                 query, limit=10, offset=page * 10, type=kind
             )
@@ -134,6 +201,10 @@ class Finder:
         if track["id"] in self._track_cache:
             return self._track_cache[track["id"]]
 
+        if self.state.is_fresh(track):
+            self._track_cache[track["id"]] = None
+            return None
+
         best, reasons = track, []
         if not track["explicit"] and not self._on_explicit_album(track):
             explicit = self._explicit_version(track)
@@ -145,6 +216,8 @@ class Finder:
                 best, reasons = album, reasons + ["album"]
 
         result = Replacement(track, best, reasons) if reasons else None
+        if result is None:
+            self.state.mark_checked(track)
         self._track_cache[track["id"]] = result
         return result
 
@@ -163,28 +236,34 @@ class Finder:
             tracks = auto_paginate(self.spotify, self.spotify.album_tracks(album["id"]))
         return any(track["explicit"] for track in tracks)
 
+    def _explicit_edition(self, album):
+        name = normalise(album["name"])
+        primary_artist = album["artists"][0]
+        for candidate in self._search(
+            f'album:"{_quote(album["name"])}" artist:"{_quote(primary_artist["name"])}"',
+            "album",
+        ):
+            if (
+                candidate["id"] != album["id"]
+                and normalise(candidate["name"]) == name
+                and candidate["album_type"] == album["album_type"]
+                and candidate["total_tracks"] == album["total_tracks"]
+                and primary_artist["id"] in _artist_ids(candidate)
+                and self._has_explicit_tracks(candidate)
+            ):
+                return Replacement(album, candidate, ["explicit"])
+        return None
+
     def album(self, album):
         if album["id"] in self._album_cache:
             return self._album_cache[album["id"]]
 
         result = None
-        if not self._has_explicit_tracks(album):
-            name = normalise(album["name"])
-            primary_artist = album["artists"][0]
-            for candidate in self._search(
-                f'album:"{_quote(album["name"])}" artist:"{_quote(primary_artist["name"])}"',
-                "album",
-            ):
-                if (
-                    candidate["id"] != album["id"]
-                    and normalise(candidate["name"]) == name
-                    and candidate["album_type"] == album["album_type"]
-                    and candidate["total_tracks"] == album["total_tracks"]
-                    and primary_artist["id"] in _artist_ids(candidate)
-                    and self._has_explicit_tracks(candidate)
-                ):
-                    result = Replacement(album, candidate, ["explicit"])
-                    break
+        if not self.state.is_fresh(album):
+            if not self._has_explicit_tracks(album):
+                result = self._explicit_edition(album)
+            if result is None:
+                self.state.mark_checked(album)
 
         self._album_cache[album["id"]] = result
         return result
