@@ -36,6 +36,13 @@ def _isrc(track):
     return (track.get("external_ids") or {}).get("isrc")
 
 
+def _own_release(candidate, track):
+    album = candidate["album"]
+    return album["album_type"] != "compilation" and bool(
+        set(_artist_ids(album)) & set(_artist_ids(track))
+    )
+
+
 def _is_album(track):
     return track["album"]["album_type"] == "album"
 
@@ -68,7 +75,7 @@ class Finder:
         results = []
         for page in range(pages):
             response = self.spotify.search(
-                query, limit=10, offset=page * 10, type=kind, market="from_token"
+                query, limit=10, offset=page * 10, type=kind
             )
             items = [item for item in response[f"{kind}s"]["items"] if item]
             results += items
@@ -96,7 +103,7 @@ class Finder:
             if _isrc(candidate) == isrc
             and _is_album(candidate)
             and candidate["explicit"] >= track["explicit"]
-            and set(_artist_ids(candidate)) & set(_artist_ids(track))
+            and _own_release(candidate, track)
         ]
         return max(candidates, key=self._album_rank, default=None)
 
@@ -112,6 +119,7 @@ class Finder:
             if candidate["explicit"]
             and normalise(candidate["name"]) == name
             and primary_artist["id"] in _artist_ids(candidate)
+            and _own_release(candidate, track)
             and abs(candidate["duration_ms"] - track["duration_ms"])
             <= EXPLICIT_DURATION_TOLERANCE_MS
         ]
