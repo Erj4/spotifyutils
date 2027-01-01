@@ -192,12 +192,15 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
                 selected[uri] = replacement
         return selected
 
-    def find_tracks(tracks):
+    def find_tracks(where, tracks):
         found = {}
-        for track in tracks:
+        for checked, track in enumerate(tracks, 1):
             replacement = finder.track(track)
             if replacement:
                 found[track["uri"]] = replacement
+            if checked % 200 == 0:
+                click.echo(f"{where}: {checked}/{len(tracks)} checked, {len(found)} to swap, "
+                           f"{finder.searched} searches so far", err=True)
         return found
 
     if liked:
@@ -206,7 +209,7 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
             for entry in auto_paginate(spotify, spotify.current_user_saved_tracks(limit=50))
             if entry.get("track") and entry["track"].get("id")
         ]
-        found = select("Liked Songs", find_tracks(tracks))
+        found = select("Liked Songs", find_tracks("Liked Songs", tracks))
         if not dry_run and found:
             upgrade.replace_in_library(
                 spotify, list(found.values()),
@@ -240,7 +243,7 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
 
         for playlist in playlists:
             entries = upgrade.playlist_entries(spotify, playlist["id"])
-            found = select(playlist["name"], find_tracks(entry for entry in entries if entry))
+            found = select(playlist["name"], find_tracks(playlist["name"], [entry for entry in entries if entry]))
             if not dry_run and found:
                 upgrade.replace_in_playlist(spotify, playlist["id"], entries, found)
 
