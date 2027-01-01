@@ -70,6 +70,7 @@ class Finder:
     saved_album_ids: set = field(default_factory=set)
     _track_cache: dict = field(default_factory=dict)
     _album_cache: dict = field(default_factory=dict)
+    _explicit_album_cache: dict = field(default_factory=dict)
 
     def _search(self, query, kind, pages=2):
         results = []
@@ -134,7 +135,7 @@ class Finder:
             return self._track_cache[track["id"]]
 
         best, reasons = track, []
-        if not track["explicit"]:
+        if not track["explicit"] and not self._on_explicit_album(track):
             explicit = self._explicit_version(track)
             if explicit:
                 best, reasons = explicit, ["explicit"]
@@ -146,6 +147,14 @@ class Finder:
         result = Replacement(track, best, reasons) if reasons else None
         self._track_cache[track["id"]] = result
         return result
+
+    def _on_explicit_album(self, track):
+        album = track["album"]
+        if not _is_album(track):
+            return False
+        if album["id"] not in self._explicit_album_cache:
+            self._explicit_album_cache[album["id"]] = self._has_explicit_tracks(album)
+        return self._explicit_album_cache[album["id"]]
 
     def _has_explicit_tracks(self, album):
         if "tracks" in album:

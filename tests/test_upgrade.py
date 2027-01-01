@@ -100,6 +100,13 @@ def test_clean_single_replaced_by_explicit_album_track():
     assert replacement.reasons == ["explicit", "album"]
 
 
+def test_clean_track_on_explicit_album_is_kept():
+    on_album = track("c", "Song", album("aa", "Album"), isrc="C1")
+    explicit_single = track("e", "Song", album("sb", "Song", "single"), explicit=True, isrc="E1")
+    fake = FakeSpotify([on_album, explicit_single], album_tracks={"aa": [on_album, track("x", "Other", None, explicit=True)]})
+    assert upgrade.Finder(fake).track(on_album) is None
+
+
 def test_explicit_needs_similar_duration():
     clean = track("c", "Song", album("aa", "Album"), isrc="C1")
     extended = track("e", "Song", album("ab", "Album"), explicit=True, isrc="E1", duration_ms=260000)
