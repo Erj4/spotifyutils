@@ -94,7 +94,10 @@ def _release_time(album):
 
 
 class State:
-    """Remembers which tracks and albums had no better version, and when that was checked."""
+    """Remembers which tracks and albums had no better version, and when that was checked.
+
+    URIs in `keep` are never swapped, whatever the rules.
+    """
 
     def __init__(self, path=None, now=None):
         self.path = path
@@ -103,6 +106,7 @@ class State:
         if path and os.path.exists(path):
             with open(path) as f:
                 data = json.load(f)
+        self.keep = data.get("keep", {})
         if data.get("rules") != RULES_VERSION:
             data = {}
         self.tracks = data.get("tracks", {})
@@ -119,6 +123,8 @@ class State:
         return self.albums if item["type"] == "album" else self.tracks
 
     def is_fresh(self, item):
+        if item["uri"] in self.keep:
+            return True
         checked = self._entries(item).get(item["id"])
         return checked is not None and self.now - checked < self._interval(item)
 
@@ -128,12 +134,16 @@ class State:
         if self._unsaved >= 200:
             self.save()
 
+    def keep_as_is(self, uri):
+        self.keep[uri] = int(self.now)
+
     def save(self):
         if not self.path:
             return
         tmp = f"{self.path}.tmp"
         with open(tmp, "w") as f:
-            json.dump({"rules": RULES_VERSION, "tracks": self.tracks, "albums": self.albums}, f)
+            json.dump({"rules": RULES_VERSION, "tracks": self.tracks, "albums": self.albums,
+                       "keep": self.keep}, f)
         os.replace(tmp, self.path)
         self._unsaved = 0
 

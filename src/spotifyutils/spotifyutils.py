@@ -187,7 +187,7 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
             if interactive and not dry_run and uri not in decisions:
                 decisions[uri] = click.confirm("Swap?", default=True, err=True)
                 if not decisions[uri]:
-                    state.mark_checked(replacement.old)
+                    state.keep_as_is(replacement.old["uri"])
             if decisions.get(uri, True):
                 selected[uri] = replacement
         return selected
@@ -249,3 +249,15 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
 
     state.save()
     click.echo(f"Done: {finder.searched} searches.", err=True)
+
+
+@cli.command()
+@click.argument("uris", nargs=-1, required=True)
+@click.option("--state", "state_path", envvar="SPOTIFYUTILS_STATE", required=True,
+              type=click.Path(dir_okay=False))
+def keep(uris, state_path):
+    """Never let upgrade-versions swap these track or album URIs."""
+    state = upgrade.State(state_path)
+    for uri in uris:
+        state.keep_as_is(uri)
+    state.save()

@@ -186,3 +186,14 @@ def test_remix_releases_only_for_remixes():
     rework = track("w", "Song Rework", album("wa", "Song Rework", "single"), isrc="X2")
     on_remixes = track("v", "Song Rework", album("va", "Remixes"), isrc="X2")
     assert upgrade.Finder(FakeSpotify([rework, on_remixes])).track(rework).new is on_remixes
+
+
+def test_kept_uris_survive_rule_changes(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    fake = FakeSpotify([single, track("t", "Song", album("aa", "Album"), isrc="X1")])
+    state = upgrade.State(path)
+    state.keep_as_is(single["uri"])
+    state.save()
+    monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
+    assert upgrade.Finder(fake, state=upgrade.State(path)).track(single) is None
