@@ -11,6 +11,8 @@ Build using the following command (replacing `VERSION` with the desired version 
 
 Replaced Liked Songs move to the top of the list, since Spotify sets a new added date.
 
+Each proposed swap's target release is checked on MusicBrainz (by ISRC): a compilation, remix, live or DJ-mix release is only used if the recording appears only on that kind of release, and a soundtrack only if no ordinary album had the recording first. If MusicBrainz doesn't know the release the swap is skipped (`--musicbrainz-unknown allow` to swap anyway); `--no-musicbrainz` turns the check off.
+
 `--state FILE` remembers tracks and albums that had nothing better, and skips them until a recheck is due (weekly for singles released in the last year, otherwise every 90 days, and all of them when the rules change).
 
 ## Signing in without a client secret
