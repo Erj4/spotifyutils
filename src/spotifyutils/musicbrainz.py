@@ -9,6 +9,7 @@ URL = "https://musicbrainz.org/ws/2/recording"
 DAY = 24 * 60 * 60
 KNOWN_TTL = 90 * DAY
 UNKNOWN_TTL = 30 * DAY
+RESTING = 10 * 60
 
 # A release of one of these types is only a target when every release of the
 # recording has that type too (a remix that was only ever released as a remix).
@@ -40,10 +41,10 @@ class MusicBrainz:
         self.interval = interval
         self.retries = retries
         self._last = 0
-        self.down = False
+        self._down_until = 0
 
     def _fetch(self, isrc):
-        if self.down:
+        if time.monotonic() < self._down_until:
             raise Busy(isrc)
         for attempt in range(self.retries + 1):
             wait = self._last + self.interval - time.monotonic()
@@ -60,7 +61,7 @@ class MusicBrainz:
             if response is not None and response.ok:
                 return response.json()
             time.sleep(5 * (attempt + 1))
-        self.down = True
+        self._down_until = time.monotonic() + RESTING
         raise Busy(isrc)
 
     def releases(self, isrc):

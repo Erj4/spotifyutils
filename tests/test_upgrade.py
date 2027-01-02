@@ -250,3 +250,31 @@ def test_deluxe_titles_match_their_release():
     assert _title("What's Your Pleasure? (The Platinum Pleasure Edition)") == _title("What’s Your Pleasure?")
     assert _title("Killin' It Girl (Remixes)") != _title("Killin’ It Girl")
     assert _title("Paradise Records (Compilation)") != _title("Paradise Records")
+
+
+class BusyMusicBrainz:
+    def verdict(self, isrc, album_name):
+        from spotifyutils.musicbrainz import Busy
+        raise Busy(isrc)
+
+
+def test_busy_musicbrainz_still_swaps_singles_for_the_artists_own_album():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X5")
+    on_album = track("t", "Song", album("aa", "Album"), isrc="X5")
+    state = upgrade.State()
+    finder = upgrade.Finder(FakeSpotify([single, on_album]), state=state, releases=BusyMusicBrainz())
+    assert finder.track(single).new is on_album
+    assert finder.release_checks["busy, swapped anyway"] == 1
+
+
+def test_busy_musicbrainz_holds_back_soundtracks_and_explicit_swaps():
+    single = track("s", "Theme", album("sa", "Theme", "single"), isrc="X6")
+    ost = track("o", "Theme", album("oa", "Film (Original Motion Picture Soundtrack)"), isrc="X6")
+    state = upgrade.State()
+    finder = upgrade.Finder(FakeSpotify([single, ost]), state=state, releases=BusyMusicBrainz())
+    assert finder.track(single) is None
+    assert single["id"] not in state.tracks
+
+    clean = track("c", "Song", album("ca", "Album"))
+    explicit = track("e", "Song", album("ea", "Album"), explicit=True)
+    assert upgrade.Finder(FakeSpotify([clean, explicit]), releases=BusyMusicBrainz()).track(clean) is None

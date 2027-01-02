@@ -57,6 +57,24 @@ def _own_release(candidate, track):
     )
 
 
+# Album names that need MusicBrainz to judge; with it busy, these wait for the next run.
+_NEEDS_CHECK = re.compile(
+    r"soundtrack|motion picture|score|music from|inspired by|remix|rework|live|compilation|collection"
+    r"|greatest|best of|hits|anthology|essential|vol\.?\s*\d|volume|picks|mix",
+    re.IGNORECASE,
+)
+
+
+def _plain_artist_album(candidate, track):
+    """An ordinary album by the track's own primary artist, safe to use without MusicBrainz."""
+    album = candidate["album"]
+    return (
+        album["album_type"] == "album"
+        and [artist["id"] for artist in album["artists"]] == [track["artists"][0]["id"]]
+        and not _NEEDS_CHECK.search(album["name"])
+    )
+
+
 def _is_album(track):
     return track["album"]["album_type"] == "album"
 
@@ -182,21 +200,27 @@ class Finder:
             -(_release_time(album) or float("inf")),
         )
 
-    def _release_ok(self, candidate):
+    def _release_ok(self, candidate, track, busy_fallback=False):
         if self.releases is None:
             return True
         isrc = _isrc(candidate)
-        verdict = self.releases.verdict(isrc, candidate["album"]["name"]) if isrc else None
+        try:
+            verdict = self.releases.verdict(isrc, candidate["album"]["name"]) if isrc else None
+        except Busy:
+            self._deferred = True
+            allowed = busy_fallback and _plain_artist_album(candidate, track)
+            self.release_checks["busy, swapped anyway" if allowed else "busy, held back"] += 1
+            return allowed
         self.release_checks[{True: "fine", False: "rejected", None: "unknown"}[verdict]] += 1
         if verdict is None and not self.allow_unknown:
             self._deferred = True
             return False
         return verdict is not False
 
-    def _pick(self, ranked):
-        """Best candidate whose release MusicBrainz accepts. Raises Busy."""
+    def _pick(self, ranked, track, busy_fallback=False):
+        """Best candidate whose release MusicBrainz accepts."""
         for candidate in ranked:
-            if self._release_ok(candidate):
+            if self._release_ok(candidate, track, busy_fallback):
                 return candidate
         return None
 
@@ -212,7 +236,7 @@ class Finder:
             and candidate["explicit"] >= track["explicit"]
             and _own_release(candidate, track)
         ]
-        return self._pick(sorted(candidates, key=self._album_rank, reverse=True))
+        return self._pick(sorted(candidates, key=self._album_rank, reverse=True), track, busy_fallback=True)
 
     def _explicit_version(self, track):
         name = normalise(track["name"])
@@ -232,7 +256,7 @@ class Finder:
         ]
         return self._pick(sorted(
             candidates, key=lambda candidate: self._album_rank(candidate, track["album"]), reverse=True,
-        ))
+        ), track)
 
     def track(self, track):
         if track["id"] in self._track_cache:
@@ -244,19 +268,14 @@ class Finder:
 
         best, reasons = track, []
         self._deferred = False
-        try:
-            if not track["explicit"] and not self._on_explicit_album(track):
-                explicit = self._explicit_version(track)
-                if explicit:
-                    best, reasons = explicit, ["explicit"]
-            if best["album"]["album_type"] == "single":
-                album = self._album_version(best)
-                if album:
-                    best, reasons = album, reasons + ["album"]
-        except Busy:
-            self.release_checks["busy"] += 1
-            self._track_cache[track["id"]] = None
-            return None
+        if not track["explicit"] and not self._on_explicit_album(track):
+            explicit = self._explicit_version(track)
+            if explicit:
+                best, reasons = explicit, ["explicit"]
+        if best["album"]["album_type"] == "single":
+            album = self._album_version(best)
+            if album:
+                best, reasons = album, reasons + ["album"]
 
         result = Replacement(track, best, reasons) if reasons else None
         if result is None and not self._deferred:
