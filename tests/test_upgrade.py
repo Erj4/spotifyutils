@@ -240,3 +240,13 @@ def test_kept_uris_survive_rule_changes(tmp_path, monkeypatch):
     state.save()
     monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
     assert upgrade.Finder(fake, state=upgrade.State(path)).track(single) is None
+
+
+def test_deluxe_titles_match_their_release():
+    from spotifyutils.musicbrainz import _title
+
+    assert _title("Short n' Sweet (Deluxe)") == _title("Short n’ Sweet")
+    assert _title("THE FIRST TIME (DELUXE VERSION)") == _title("THE FIRST TIME")
+    assert _title("What's Your Pleasure? (The Platinum Pleasure Edition)") == _title("What’s Your Pleasure?")
+    assert _title("Killin' It Girl (Remixes)") != _title("Killin’ It Girl")
+    assert _title("Paradise Records (Compilation)") != _title("Paradise Records")

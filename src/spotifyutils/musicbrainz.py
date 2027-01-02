@@ -1,4 +1,5 @@
 import time
+import re
 import unicodedata
 
 import requests
@@ -18,8 +19,14 @@ class Busy(Exception):
     pass
 
 
+_EDITION = re.compile(
+    r"\s*(?:[(\[]|\s-\s)?(?:[\w ]*\s)?(?:deluxe|edition|version|expanded|bonus|preluxe)(?:\s[\w ]*)?[)\]]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def _title(name):
-    name = unicodedata.normalize("NFKC", name).casefold()
+    name = _EDITION.sub("", unicodedata.normalize("NFKC", name)).casefold()
     return "".join(ch for ch in name if ch.isalnum())
 
 
