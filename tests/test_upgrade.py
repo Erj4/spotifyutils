@@ -176,3 +176,67 @@ def test_state_is_dropped_when_rules_change(tmp_path, monkeypatch):
     state.save()
     monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
     assert upgrade.State(path).tracks == {}
+
+
+def musicbrainz(releases_by_isrc):
+    from spotifyutils.musicbrainz import MusicBrainz
+    cache = {isrc: {"checked": 10**10, "releases": [
+        {"title": t, "date": d, "primary": p, "secondary": sec} for t, d, p, sec in releases]}
+        for isrc, releases in releases_by_isrc.items()}
+    return MusicBrainz(cache, now=10**10)
+
+
+def test_musicbrainz_rejects_incidental_compilations_and_remixes():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    remixes = track("r", "Song", album("ra", "Song (Remixes)"), isrc="X1")
+    best_of = track("b", "Song", album("ba", "Best Of"), isrc="X1")
+    studio = track("t", "Song", album("aa", "Album", release_date="2023-01-01"), isrc="X1")
+    mb = musicbrainz({"X1": [
+        ("Song", "2018", "Single", []),
+        ("Song (Remixes)", "2019", "EP", ["Remix"]),
+        ("Best Of", "2022", "Album", ["Compilation"]),
+        ("Album", "2019", "Album", []),
+    ]})
+    fake = FakeSpotify([single, remixes, best_of, studio])
+    finder = upgrade.Finder(fake, releases=mb)
+    assert finder.track(single).new is studio
+    assert finder.release_checks["rejected"] >= 1
+
+
+def test_musicbrainz_allows_remix_of_a_remix():
+    rework = track("w", "Song Rework", album("wa", "Song Rework", "single"), isrc="X2")
+    on_remixes = track("v", "Song Rework", album("va", "Remixes"), isrc="X2")
+    mb = musicbrainz({"X2": [("Song Rework", "2015", "Single", ["Remix"]), ("Remixes", "2015", "Album", ["Remix"])]})
+    assert upgrade.Finder(FakeSpotify([rework, on_remixes]), releases=mb).track(rework).new is on_remixes
+
+
+def test_musicbrainz_soundtrack_only_when_original_source():
+    single = track("s", "Theme", album("sa", "Theme", "single"), isrc="X3")
+    ost = track("o", "Theme", album("oa", "Film (Soundtrack)"), isrc="X3")
+    original = [("Theme", "2020", "Single", []), ("Film (Soundtrack)", "2020", "Album", ["Soundtrack"])]
+    assert upgrade.Finder(FakeSpotify([single, ost]), releases=musicbrainz({"X3": original})).track(single).new is ost
+    later = original + [("Studio", "2010", "Album", [])]
+    assert upgrade.Finder(FakeSpotify([single, ost]), releases=musicbrainz({"X3": later})).track(single) is None
+
+
+def test_musicbrainz_unknown_release_is_skipped_but_not_marked_checked():
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X4")
+    on_album = track("t", "Song", album("aa", "Album"), isrc="X4")
+    state = upgrade.State()
+    finder = upgrade.Finder(FakeSpotify([single, on_album]), state=state, releases=musicbrainz({"X4": []}))
+    assert finder.track(single) is None
+    assert finder.release_checks["unknown"] == 1
+    assert single["id"] not in state.tracks
+    allowing = upgrade.Finder(FakeSpotify([single, on_album]), releases=musicbrainz({"X4": []}), allow_unknown=True)
+    assert allowing.track(single).new is on_album
+
+
+def test_kept_uris_survive_rule_changes(tmp_path, monkeypatch):
+    path = str(tmp_path / "state.json")
+    single = track("s", "Song", album("sa", "Song", "single"), isrc="X1")
+    fake = FakeSpotify([single, track("t", "Song", album("aa", "Album"), isrc="X1")])
+    state = upgrade.State(path)
+    state.keep_as_is(single["uri"])
+    state.save()
+    monkeypatch.setattr(upgrade, "RULES_VERSION", upgrade.RULES_VERSION + 1)
+    assert upgrade.Finder(fake, state=upgrade.State(path)).track(single) is None

@@ -4,6 +4,7 @@ import yaml
 
 from spotifyutils.buffered import auto_paginate, BufferedFunction
 from spotifyutils import connection, upgrade
+from spotifyutils.musicbrainz import MusicBrainz
 
 
 @click.group()
@@ -166,8 +167,13 @@ def like_playlist(spotify, playlist_id, interactive):
 @click.option("--dry-run", is_flag=True, help="Only list the swaps.")
 @click.option("--state", "state_path", envvar="SPOTIFYUTILS_STATE", type=click.Path(dir_okay=False),
               help="Remember checked tracks here and skip them until a recheck is due.")
+@click.option("--musicbrainz/--no-musicbrainz", "use_musicbrainz", default=True,
+              help="Check target releases' types (compilation, remix, soundtrack...) on MusicBrainz.")
+@click.option("--musicbrainz-unknown", type=click.Choice(["skip", "allow"]), default="skip",
+              help="What to do when MusicBrainz doesn't know the target release.")
 @click.pass_obj
-def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run, state_path):
+def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, interactive, dry_run, state_path,
+                     use_musicbrainz, musicbrainz_unknown):
     """Swap singles for identical album tracks and clean versions for explicit ones."""
     me = spotify.current_user()["id"]
 
@@ -176,7 +182,11 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
         for entry in auto_paginate(spotify, spotify.current_user_saved_albums(limit=50))
     ]
     state = upgrade.State(state_path)
-    finder = upgrade.Finder(spotify, {album["id"] for album in saved_albums}, state)
+    finder = upgrade.Finder(
+        spotify, {album["id"] for album in saved_albums}, state,
+        releases=MusicBrainz(state.musicbrainz) if use_musicbrainz else None,
+        allow_unknown=musicbrainz_unknown == "allow",
+    )
 
     decisions = {}
 
@@ -187,7 +197,7 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
             if interactive and not dry_run and uri not in decisions:
                 decisions[uri] = click.confirm("Swap?", default=True, err=True)
                 if not decisions[uri]:
-                    state.mark_checked(replacement.old)
+                    state.keep_as_is(replacement.old["uri"])
             if decisions.get(uri, True):
                 selected[uri] = replacement
         return selected
@@ -248,4 +258,17 @@ def upgrade_versions(spotify, liked, albums, playlist_names, no_playlists, inter
                 upgrade.replace_in_playlist(spotify, playlist["id"], entries, found)
 
     state.save()
-    click.echo(f"Done: {finder.searched} searches.", err=True)
+    checks = ", ".join(f"{n} {kind}" for kind, n in sorted(finder.release_checks.items()))
+    click.echo(f"Done: {finder.searched} searches; MusicBrainz: {checks or 'no checks'}.", err=True)
+
+
+@cli.command()
+@click.argument("uris", nargs=-1, required=True)
+@click.option("--state", "state_path", envvar="SPOTIFYUTILS_STATE", required=True,
+              type=click.Path(dir_okay=False))
+def keep(uris, state_path):
+    """Never let upgrade-versions swap these track or album URIs."""
+    state = upgrade.State(state_path)
+    for uri in uris:
+        state.keep_as_is(uri)
+    state.save()

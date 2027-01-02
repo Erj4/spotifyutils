@@ -3,7 +3,10 @@ import os
 import re
 import time
 from datetime import datetime, timezone
+from collections import Counter
 from dataclasses import dataclass, field
+
+from spotifyutils.musicbrainz import Busy
 
 from spotifyutils.buffered import auto_paginate
 
@@ -88,7 +91,10 @@ def _release_time(album):
 
 
 class State:
-    """Remembers which tracks and albums had no better version, and when that was checked."""
+    """Remembers which tracks and albums had no better version, and when that was checked.
+
+    URIs in `keep` are never swapped, whatever the rules.
+    """
 
     def __init__(self, path=None, now=None):
         self.path = path
@@ -97,6 +103,8 @@ class State:
         if path and os.path.exists(path):
             with open(path) as f:
                 data = json.load(f)
+        self.keep = data.get("keep", {})
+        self.musicbrainz = data.get("musicbrainz", {})
         if data.get("rules") != RULES_VERSION:
             data = {}
         self.tracks = data.get("tracks", {})
@@ -113,6 +121,8 @@ class State:
         return self.albums if item["type"] == "album" else self.tracks
 
     def is_fresh(self, item):
+        if item["uri"] in self.keep:
+            return True
         checked = self._entries(item).get(item["id"])
         return checked is not None and self.now - checked < self._interval(item)
 
@@ -122,12 +132,16 @@ class State:
         if self._unsaved >= 200:
             self.save()
 
+    def keep_as_is(self, uri):
+        self.keep[uri] = int(self.now)
+
     def save(self):
         if not self.path:
             return
         tmp = f"{self.path}.tmp"
         with open(tmp, "w") as f:
-            json.dump({"rules": RULES_VERSION, "tracks": self.tracks, "albums": self.albums}, f)
+            json.dump({"rules": RULES_VERSION, "tracks": self.tracks, "albums": self.albums,
+                       "keep": self.keep, "musicbrainz": self.musicbrainz}, f)
         os.replace(tmp, self.path)
         self._unsaved = 0
 
@@ -137,7 +151,10 @@ class Finder:
     spotify: object
     saved_album_ids: set = field(default_factory=set)
     state: State = field(default_factory=State)
+    releases: object = None
+    allow_unknown: bool = False
     searched: int = 0
+    release_checks: Counter = field(default_factory=Counter)
     _track_cache: dict = field(default_factory=dict)
     _album_cache: dict = field(default_factory=dict)
     _explicit_album_cache: dict = field(default_factory=dict)
@@ -165,6 +182,24 @@ class Finder:
             -(_release_time(album) or float("inf")),
         )
 
+    def _release_ok(self, candidate):
+        if self.releases is None:
+            return True
+        isrc = _isrc(candidate)
+        verdict = self.releases.verdict(isrc, candidate["album"]["name"]) if isrc else None
+        self.release_checks[{True: "fine", False: "rejected", None: "unknown"}[verdict]] += 1
+        if verdict is None and not self.allow_unknown:
+            self._deferred = True
+            return False
+        return verdict is not False
+
+    def _pick(self, ranked):
+        """Best candidate whose release MusicBrainz accepts. Raises Busy."""
+        for candidate in ranked:
+            if self._release_ok(candidate):
+                return candidate
+        return None
+
     def _album_version(self, track):
         isrc = _isrc(track)
         if not isrc:
@@ -177,7 +212,7 @@ class Finder:
             and candidate["explicit"] >= track["explicit"]
             and _own_release(candidate, track)
         ]
-        return max(candidates, key=self._album_rank, default=None)
+        return self._pick(sorted(candidates, key=self._album_rank, reverse=True))
 
     def _explicit_version(self, track):
         name = normalise(track["name"])
@@ -195,11 +230,9 @@ class Finder:
             and abs(candidate["duration_ms"] - track["duration_ms"])
             <= EXPLICIT_DURATION_TOLERANCE_MS
         ]
-        return max(
-            candidates,
-            key=lambda candidate: self._album_rank(candidate, track["album"]),
-            default=None,
-        )
+        return self._pick(sorted(
+            candidates, key=lambda candidate: self._album_rank(candidate, track["album"]), reverse=True,
+        ))
 
     def track(self, track):
         if track["id"] in self._track_cache:
@@ -210,17 +243,23 @@ class Finder:
             return None
 
         best, reasons = track, []
-        if not track["explicit"] and not self._on_explicit_album(track):
-            explicit = self._explicit_version(track)
-            if explicit:
-                best, reasons = explicit, ["explicit"]
-        if best["album"]["album_type"] == "single":
-            album = self._album_version(best)
-            if album:
-                best, reasons = album, reasons + ["album"]
+        self._deferred = False
+        try:
+            if not track["explicit"] and not self._on_explicit_album(track):
+                explicit = self._explicit_version(track)
+                if explicit:
+                    best, reasons = explicit, ["explicit"]
+            if best["album"]["album_type"] == "single":
+                album = self._album_version(best)
+                if album:
+                    best, reasons = album, reasons + ["album"]
+        except Busy:
+            self.release_checks["busy"] += 1
+            self._track_cache[track["id"]] = None
+            return None
 
         result = Replacement(track, best, reasons) if reasons else None
-        if result is None:
+        if result is None and not self._deferred:
             self.state.mark_checked(track)
         self._track_cache[track["id"]] = result
         return result
